@@ -18,6 +18,7 @@ import reactor.core.Scannable;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
 import reactor.test.StepVerifier;
+import reactor.test.publisher.TestPublisher;
 import reactor.util.concurrent.Queues;
 import reactor.util.function.Tuple2;
 
@@ -56,6 +57,37 @@ class ParallelMergeOrderedTest {
 		    })
 		    .expectComplete()
 		    .verify(Duration.ofSeconds(5)); //should run in 3s
+	}
+
+	@Test
+	void railErrorDoesNotWaitForCancelledSource() {
+		RuntimeException failure = new RuntimeException("boom");
+
+		Flux.range(0, 3)
+		    .parallel(2)
+		    .doOnNext(i -> {
+			    throw failure;
+		    })
+		    .ordered(Comparator.naturalOrder())
+		    .as(StepVerifier::create)
+		    .expectErrorMatches(e -> e == failure)
+		    .verify(Duration.ofSeconds(5));
+	}
+
+	@Test
+	void railErrorCancelsOtherRailAndDiscardsBufferedValuesWithoutDemand() {
+		TestPublisher<Integer> first = TestPublisher.create();
+		TestPublisher<Integer> second = TestPublisher.create();
+		IllegalStateException failure = new IllegalStateException("boom");
+
+		StepVerifier.create(ParallelFlux.from(first, second).ordered(Comparator.naturalOrder(), 2), 0)
+		            .then(() -> first.next(2, 3))
+		            .then(() -> second.error(failure))
+		            .expectErrorMatches(e -> e == failure)
+		            .verifyThenAssertThat(Duration.ofSeconds(5))
+		            .hasDiscardedExactly(2, 3);
+
+		first.assertCancelled(1);
 	}
 
 	@Test
