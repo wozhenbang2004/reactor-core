@@ -112,6 +112,10 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 	}
 
 
+	enum ErrorMode {
+		IMMEDIATE, DELAY, FIRST_RAIL_ERROR
+	}
+
 	static final class MergeOrderedMainProducer<T> implements InnerProducer<T> {
 
 		static final Object DONE = new Object();
@@ -120,10 +124,8 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 		final MergeOrderedInnerSubscriber<T>[] subscribers;
 		final Comparator<? super T> comparator;
 		final @Nullable Object[] values;
-		final boolean delayError;
+		final ErrorMode errorMode;
 		final boolean waitForAllSources;
-
-		boolean done;
 
 		volatile @Nullable Throwable error;
 
@@ -149,9 +151,14 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 
 		MergeOrderedMainProducer(CoreSubscriber<? super T> actual,
 				Comparator<? super T> comparator, int prefetch, int n, boolean delayError, boolean waitForAllSources) {
+			this(actual, comparator, prefetch, n, delayError ? ErrorMode.DELAY : ErrorMode.IMMEDIATE, waitForAllSources);
+		}
+
+		MergeOrderedMainProducer(CoreSubscriber<? super T> actual,
+				Comparator<? super T> comparator, int prefetch, int n, ErrorMode errorMode, boolean waitForAllSources) {
 			this.actual = actual;
 			this.comparator = comparator;
-			this.delayError = delayError;
+			this.errorMode = errorMode;
 			this.waitForAllSources = waitForAllSources;
 
 			@SuppressWarnings("unchecked")
@@ -202,22 +209,19 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 		void onInnerError(MergeOrderedInnerSubscriber<T> inner, Throwable ex) {
 			Throwable e = Operators.onNextInnerError(ex, actual().currentContext(), this);
 			if (e != null) {
-				if (Exceptions.addThrowable(ERROR, this, e)) {
-					if (!delayError) {
-						done = true;
+				// A parallel source can broadcast the same failure to every rail.
+				boolean railError = errorMode == ErrorMode.FIRST_RAIL_ERROR;
+				boolean added = railError ? ERROR.compareAndSet(this, null, e) : Exceptions.addThrowable(ERROR, this, e);
+				if (!added) {
+					inner.done = true;
+					if (!railError || error != e) {
+						Operators.onErrorDropped(e, actual.currentContext());
 					}
-					inner.done = true;
-					drain();
-				}
-				else {
-					inner.done = true;
-					Operators.onErrorDropped(e, actual.currentContext());
+					return;
 				}
 			}
-			else {
-				inner.done = true;
-				drain();
-			}
+			inner.done = true;
+			drain();
 		}
 
 		void drain() {
@@ -240,13 +244,8 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 				long r = requested;
 
 				for (;;) {
-					boolean d = this.done;
 					if (cancelled != 0) {
-						Arrays.fill(values, null);
-
-						for (MergeOrderedInnerSubscriber<T> inner : subscribers) {
-							inner.queue.clear();
-						}
+						discardData();
 						return;
 					}
 
@@ -276,7 +275,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 						}
 					}
 
-					if (checkTerminated(d || innerDoneCount == n, actual)) {
+					if (checkTerminated(innerDoneCount == n, actual)) {
 						return;
 					}
 
@@ -329,37 +328,31 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 			}
 		}
 
-		boolean checkTerminated(boolean d, Subscriber<?> a) {
+		boolean checkTerminated(boolean allDone, Subscriber<?> a) {
 			if (cancelled != 0) {
 				discardData();
 				return true;
 			}
-			
-			if (!d) {
+
+			// Read the error after observing which sources are done.
+			Throwable e = error;
+			if (!allDone && (e == null || errorMode == ErrorMode.DELAY)) {
 				return false;
 			}
-			
-			if (delayError) {
-				Throwable e = error;
-				if (e != null && e != Exceptions.TERMINATED) {
+
+			if (e != null && e != Exceptions.TERMINATED) {
+				// Keep the first rail error so a late broadcast can be recognized by identity.
+				if (errorMode != ErrorMode.FIRST_RAIL_ERROR) {
 					e = Exceptions.terminate(ERROR, this);
-					a.onError(e);
 				}
-				else {
-					a.onComplete();
-				}
-			}
-			else {
-				Throwable e = error;
-				if (e != null && e != Exceptions.TERMINATED) {
-					e = Exceptions.terminate(ERROR, this);
+				if (errorMode != ErrorMode.DELAY) {
 					cancel();
 					discardData();
-					a.onError(e);
 				}
-				else {
-					a.onComplete();
-				}
+				a.onError(e);
+			}
+			else {
+				a.onComplete();
 			}
 			return true;
 		}
@@ -372,9 +365,16 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 				}
 			}
 			Arrays.fill(values, null);
-			for (MergeOrderedInnerSubscriber<T> subscriber : subscribers) {
-				Operators.onDiscardQueueWithClear(subscriber.queue, ctx, null);
+
+			// An in-flight onNext can still enqueue a value after its queue was cleared.
+			int missed = wip;
+			do {
+				for (MergeOrderedInnerSubscriber<T> subscriber : subscribers) {
+					Operators.onDiscardQueueWithClear(subscriber.queue, ctx, null);
+				}
+				missed = WIP.addAndGet(this, -missed);
 			}
+			while (missed != 0);
 		}
 		
 		@Override
@@ -382,7 +382,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 			if (key == Attr.ACTUAL) return actual;
 			if (key == Attr.CANCELLED) return this.cancelled > 0;
 			if (key == Attr.ERROR) return this.error;
-			if (key == Attr.DELAY_ERROR) return delayError;
+			if (key == Attr.DELAY_ERROR) return errorMode == ErrorMode.DELAY;
 			if (key == Attr.REQUESTED_FROM_DOWNSTREAM) return requested - emitted;
 			if (key == Attr.RUN_STYLE) return Attr.RunStyle.SYNC;
 
@@ -424,7 +424,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 
 		@Override
 		public void onNext(T item) {
-			if (parent.done || done) {
+			if (done) {
 				Operators.onNextDropped(item, actual().currentContext());
 				return;
 			}
@@ -451,10 +451,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 			int c = consumed + 1;
 			if (c == limit) {
 				consumed = 0;
-				Subscription sub = s;
-				if (sub != this) {
-					sub.request(c);
-				}
+				s.request(c);
 			}
 			else {
 				consumed = c;
@@ -463,10 +460,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 
 		@Override
 		public void cancel() {
-			Subscription sub  = S.getAndSet(this, this);
-			if (sub != null && sub != this) {
-				sub.cancel();
-			}
+			Operators.terminate(S, this);
 		}
 
 		@Override
