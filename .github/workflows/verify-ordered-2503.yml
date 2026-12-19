@@ -1,0 +1,63 @@
+name: Verify ordered-2503
+on:
+  push:
+    branches: [ci/ordered-2503-v2-62774a905]
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'wozhenbang2004/reactor-core'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 62774a905a900dcbeade68be15fdd8eab7e2aca5
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify revision
+        run: |
+          git rev-parse HEAD
+          test "$(git rev-parse HEAD)" = "62774a905a900dcbeade68be15fdd8eab7e2aca5"
+          test "$(git rev-parse HEAD^)" = "3673de1c7cf39e82459969f5d27eaae79b35e860"
+          git diff --check 3673de1c7cf39e82459969f5d27eaae79b35e860 HEAD
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '8'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '11'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Check Reactor
+        run: |
+          java -version
+          ./gradlew --no-daemon --no-scan --max-workers=2 --continue -PspotlessFrom=3673de1c7cf39e82459969f5d27eaae79b35e860 spotlessCheck japicmp checkstyleNohttp check :reactor-core:java11Test :reactor-core:java21Test
+      - name: Verify regression coverage
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import pathlib, xml.etree.ElementTree as ET
+          tests=set()
+          for d in sorted(pathlib.Path('.').glob('*/build/test-results/*')):
+              xml=[ET.parse(f).getroot() for f in d.glob('TEST-*.xml')]
+              print(d,len(xml),{k:sum(int(r.get(k,0)) for r in xml) for k in ('tests','skipped','failures','errors')})
+              for suite in xml:
+                  if suite.get('name','').endswith('.ParallelMergeOrderedTest'):
+                      for tc in suite.findall('testcase'):
+                          print(tc.attrib)
+                          if len(tc)==0:tests.add(tc.get('name').split('(')[0])
+          assert {'railErrorDoesNotWaitForCancelledSource','railErrorCancelsOtherRailAndDiscardsBufferedValuesWithoutDemand'} <= tests
+          PY
