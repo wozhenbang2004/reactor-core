@@ -15,13 +15,16 @@ import java.util.function.Function;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.reactivestreams.Publisher;
 import org.reactivestreams.Subscription;
 
 import reactor.core.CoreSubscriber;
 import reactor.core.Exceptions;
 import reactor.core.Scannable;
+import reactor.test.ParameterizedTestWithName;
 import reactor.test.StepVerifier;
+import reactor.test.publisher.TestPublisher;
 import reactor.util.concurrent.Queues;
 import reactor.util.function.Tuple2;
 import reactor.util.function.Tuples;
@@ -684,6 +687,28 @@ class FluxMergeComparingTest {
 				.as(StepVerifier::create)
 				.expectNext(1, 2)
 				.verifyComplete();
+	}
+
+	@ParameterizedTestWithName
+	@ValueSource(booleans = {true, false})
+	void dropsValuesAfterAnotherSourceFails(boolean waitForAllSources) {
+		TestPublisher<Integer> first = TestPublisher.create();
+		TestPublisher<Integer> second = TestPublisher.create();
+		RuntimeException failure = new RuntimeException("boom");
+		Flux<Integer> merged = waitForAllSources ? Flux.mergeComparing(first, second) : Flux.mergePriority(first, second);
+
+		StepVerifier.create(merged.doOnNext(i -> {
+			second.error(failure);
+			first.next(3);
+		}), 0)
+		            .then(() -> first.next(1))
+		            .then(() -> second.next(2))
+		            .thenRequest(1)
+		            .expectNext(1)
+		            .expectErrorMatches(e -> e == failure)
+		            .verifyThenAssertThat()
+		            .hasDroppedExactly(3)
+		            .hasDiscardedExactly(2);
 	}
 
 	@Test
