@@ -14,10 +14,15 @@ import java.util.List;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.provider.ValueSource;
 import reactor.core.Scannable;
+import reactor.core.TestLoggerExtension;
 import reactor.core.scheduler.Scheduler;
 import reactor.core.scheduler.Schedulers;
+import reactor.test.ParameterizedTestWithName;
 import reactor.test.StepVerifier;
+import reactor.test.publisher.TestPublisher;
+import reactor.test.util.TestLogger;
 import reactor.util.concurrent.Queues;
 import reactor.util.function.Tuple2;
 
@@ -56,6 +61,56 @@ class ParallelMergeOrderedTest {
 		    })
 		    .expectComplete()
 		    .verify(Duration.ofSeconds(5)); //should run in 3s
+	}
+
+	@Test
+	void railErrorDoesNotWaitForCancelledSource() {
+		RuntimeException failure = new RuntimeException("boom");
+
+		Flux.range(0, 3)
+		    .parallel(2)
+		    .doOnNext(i -> {
+			    throw failure;
+		    })
+		    .ordered(Comparator.naturalOrder())
+		    .as(StepVerifier::create)
+		    .expectErrorMatches(e -> e == failure)
+		    .verify(Duration.ofSeconds(5));
+	}
+
+	@ParameterizedTestWithName
+	@ValueSource(longs = {0, 1})
+	void railErrorCancelsOtherRailAndDiscardsBufferedValues(long initialRequest) {
+		TestPublisher<Integer> first = TestPublisher.create();
+		TestPublisher<Integer> second = TestPublisher.create();
+		IllegalStateException failure = new IllegalStateException("boom");
+
+		StepVerifier.create(ParallelFlux.from(first, second).ordered(Comparator.naturalOrder(), 2), initialRequest)
+		            .then(() -> first.next(2, 3))
+		            .then(() -> second.error(failure))
+		            .expectErrorMatches(e -> e == failure)
+		            .verifyThenAssertThat(Duration.ofSeconds(5))
+		            .hasDiscardedExactly(2, 3);
+
+		first.assertCancelled(1);
+	}
+
+	@Test
+	@TestLoggerExtension.Redirect
+	void synchronousRailErrorDoesNotReportDuplicateSubscription(TestLogger testLogger) {
+		RuntimeException failure = new RuntimeException("boom");
+		TestPublisher<Integer> second = TestPublisher.create();
+
+		ParallelFlux.from(Flux.<Integer>error(failure), second)
+		            .ordered(Comparator.naturalOrder())
+		            .as(StepVerifier::create)
+		            .expectErrorMatches(e -> e == failure)
+		            .verify(Duration.ofSeconds(5));
+
+		assertThat(second.subscribeCount()).isOne();
+		second.assertCancelled(1);
+		second.assertWasNotRequested();
+		assertThat(testLogger.getOutContent()).doesNotContain("Duplicate Subscription");
 	}
 
 	@Test

@@ -7,6 +7,7 @@ package reactor.core.publisher;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
@@ -22,6 +23,8 @@ import reactor.core.CoreSubscriber;
 import reactor.core.Exceptions;
 import reactor.core.Scannable;
 import reactor.test.StepVerifier;
+import reactor.test.publisher.TestPublisher;
+import reactor.test.subscriber.TestSubscriber;
 import reactor.util.concurrent.Queues;
 import reactor.util.function.Tuple2;
 import reactor.util.function.Tuples;
@@ -322,6 +325,31 @@ class FluxMergeComparingTest {
 		//default value
 		assertThat(fmo.scan(Scannable.Attr.BUFFERED)).isEqualTo(0);
 		assertThat(fmo.scan(Scannable.Attr.RUN_STYLE)).isSameAs(Scannable.Attr.RunStyle.SYNC);
+	}
+
+	@Test
+	void discardsValueEnqueuedAfterOtherSourceFailed() {
+		List<Object> discarded = new ArrayList<>();
+		TestSubscriber<Integer> actual = TestSubscriber.builder()
+				.contextPutAll(Operators.enableOnDiscard(null, discarded::add))
+				.build();
+		FluxMergeComparing.MergeOrderedMainProducer<Integer> main =
+				new FluxMergeComparing.MergeOrderedMainProducer<>(actual, Comparator.naturalOrder(), 4, 2, false, true);
+		actual.onSubscribe(main);
+		TestPublisher<Integer> first = TestPublisher.create();
+		first.subscribe(main.subscribers[0]);
+		first.next(1, 2);
+		RuntimeException failure = new RuntimeException("boom");
+		Flux.<Integer>error(failure).subscribe(main.subscribers[1]);
+
+		// Resume an onNext that passed the done check before the error.
+		main.subscribers[0].queue.offer(3);
+		main.drain();
+
+		assertThat(actual.expectTerminalError()).isSameAs(failure);
+		assertThat(actual.getReceivedOnNext()).isEmpty();
+		assertThat(discarded).containsExactly(1, 2, 3);
+		assertThat(main.subscribers[0].queue).isEmpty();
 	}
 
 	@Test

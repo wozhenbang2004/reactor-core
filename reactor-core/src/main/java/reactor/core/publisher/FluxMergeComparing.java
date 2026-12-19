@@ -242,11 +242,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 				for (;;) {
 					boolean d = this.done;
 					if (cancelled != 0) {
-						Arrays.fill(values, null);
-
-						for (MergeOrderedInnerSubscriber<T> inner : subscribers) {
-							inner.queue.clear();
-						}
+						discardData();
 						return;
 					}
 
@@ -372,9 +368,16 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 				}
 			}
 			Arrays.fill(values, null);
-			for (MergeOrderedInnerSubscriber<T> subscriber : subscribers) {
-				Operators.onDiscardQueueWithClear(subscriber.queue, ctx, null);
+
+			// An in-flight onNext can still enqueue a value after its queue was cleared.
+			int missed = wip;
+			do {
+				for (MergeOrderedInnerSubscriber<T> subscriber : subscribers) {
+					Operators.onDiscardQueueWithClear(subscriber.queue, ctx, null);
+				}
+				missed = WIP.addAndGet(this, -missed);
 			}
+			while (missed != 0);
 		}
 		
 		@Override
@@ -451,10 +454,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 			int c = consumed + 1;
 			if (c == limit) {
 				consumed = 0;
-				Subscription sub = s;
-				if (sub != this) {
-					sub.request(c);
-				}
+				s.request(c);
 			}
 			else {
 				consumed = c;
@@ -463,10 +463,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 
 		@Override
 		public void cancel() {
-			Subscription sub  = S.getAndSet(this, this);
-			if (sub != null && sub != this) {
-				sub.cancel();
-			}
+			Operators.terminate(S, this);
 		}
 
 		@Override
