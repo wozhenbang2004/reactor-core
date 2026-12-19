@@ -451,10 +451,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 			int c = consumed + 1;
 			if (c == limit) {
 				consumed = 0;
-				Subscription sub = s;
-				if (sub != this) {
-					sub.request(c);
-				}
+				s.request(c);
 			}
 			else {
 				consumed = c;
@@ -463,10 +460,7 @@ final class FluxMergeComparing<T> extends Flux<T> implements SourceProducer<T> {
 
 		@Override
 		public void cancel() {
-			Subscription sub  = S.getAndSet(this, this);
-			if (sub != null && sub != this) {
-				sub.cancel();
-			}
+			Operators.terminate(S, this);
 		}
 
 		@Override
